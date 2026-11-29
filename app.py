@@ -1,3 +1,4 @@
+import difflib
 import os
 import re
 import requests
@@ -15,6 +16,48 @@ HEADERS = {
 }
 
 CACHE = {}
+
+POPULAR_CARS = [
+    "Hyundai Elantra", "Hyundai Sonata", "Hyundai Tucson", "Hyundai Santa Fe", "Hyundai Accent",
+    "Kia Sorento", "Kia Sportage", "Kia Optima", "Kia Rio", "Kia Cerato", "Kia K5",
+    "Toyota Camry", "Toyota Prius", "Toyota Corolla", "Toyota Prado", "Toyota Land Cruiser",
+    "BMW 530", "BMW 320", "BMW X5", "BMW 528", "BMW 730",
+    "Mercedes E 200", "Mercedes C 180", "Mercedes E 220", "Mercedes S 500", "Mercedes G 63",
+    "Chevrolet Cruze", "Chevrolet Aveo", "Chevrolet Malibu", "Chevrolet Captiva",
+    "Ford Fusion", "Ford Focus", "Ford Mustang",
+    "Lada Niva", "Lada Priora", "Lada 2107", "Lada Granta",
+    "Nissan Sunny", "Nissan X-Trail", "Nissan Tiida",
+    "Opel Astra", "Opel Vectra"
+]
+
+def parse_car_query(car_query: str):
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", car_query)
+    target_year = int(year_match.group(1)) if year_match else None
+    model_name = re.sub(r"\b(19\d{2}|20\d{2})\b", "", car_query).strip()
+    return model_name, target_year
+
+def suggest_car_name(query: str) -> str:
+    if not query or not query.strip():
+        return query
+    
+    model_name, target_year = parse_car_query(query)
+    if not model_name:
+        return query
+
+    # difflib vasitəsilə ən yaxın uyğun gələn avtomobil adını tapırıq
+    matches = difflib.get_close_matches(model_name, POPULAR_CARS, n=1, cutoff=0.4)
+    if not matches:
+        lower_cars = [c.lower() for c in POPULAR_CARS]
+        matches_lower = difflib.get_close_matches(model_name.lower(), lower_cars, n=1, cutoff=0.4)
+        if matches_lower:
+            idx = lower_cars.index(matches_lower[0])
+            suggested_model = POPULAR_CARS[idx]
+        else:
+            suggested_model = model_name
+    else:
+        suggested_model = matches[0]
+
+    return f"{suggested_model} {target_year}" if target_year else suggested_model
 
 def get_gemini_client():
     api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
@@ -34,12 +77,6 @@ def correct_car_name(raw_query: str) -> str:
         return (res.text or raw_query).strip()
     except Exception:
         return raw_query
-
-def parse_car_query(car_query: str):
-    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", car_query)
-    target_year = int(year_match.group(1)) if year_match else None
-    model_name = re.sub(r"\b(19\d{2}|20\d{2})\b", "", car_query).strip()
-    return model_name, target_year
 
 def _fetch_turbo(query_str: str):
     model_name, target_year = parse_car_query(query_str)
@@ -120,7 +157,16 @@ def scrape_turbo_az(car_query: str):
     if key in CACHE:
         return CACHE[key]
 
-    result = _fetch_turbo(car_query)
+    # AI çağırmadan 0.001 saniyəyə difflib ilə ən yaxın avtomobil adını alırıq
+    suggested = suggest_car_name(car_query)
+    result = _fetch_turbo(suggested)
+
+    if suggested.lower() != key:
+        result["corrected_car"] = suggested
+
+    if not result["ads"] and suggested.lower() != key:
+        result = _fetch_turbo(car_query)
+
     if not result["ads"]:
         corrected = correct_car_name(car_query)
         if corrected.lower() != key:
@@ -143,3 +189,36 @@ def identify_car_from_image(image_path: str) -> str:
             contents=[img, prompt]
         )
     return (response.text or "").strip()
+
+st.set_page_config(page_title="Avtomobil Axtarış Sistemi", layout="wide")
+st.title("Avtomobil Axtarış və Qiymət Analizi")
+
+user_input = st.text_input("Avtomobil adını daxil edin:", placeholder="Məsələn: Hunday Elantra 2018")
+
+if st.button("Axtar"):
+    if user_input:
+        with st.spinner("Axtarılır..."):
+            data = scrape_turbo_az(user_input)
+
+            if "corrected_car" in data:
+                st.info(f"Düzəliş olunmuş ad: **{data['corrected_car']}**")
+
+            st.subheader(f"Nəticələr: {data['car']}")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Orta Qiymət", f"{data['average_price_azn']} AZN")
+            c2.metric("Min Qiymət", f"{data['min_price_azn']} AZN")
+            c3.metric("Maks Qiymət", f"{data['max_price_azn']} AZN")
+
+            st.write("---")
+            st.write("### Elanlar")
+            cols = st.columns(3)
+            for i, ad in enumerate(data.get("ads", [])):
+                with cols[i % 3]:
+                    if ad.get("image"):
+                        st.image(ad["image"], use_column_width=True)
+                    st.write(f"**{ad['title']}**")
+                    st.write(f"Qiymət: {ad['price']}")
+                    st.write(f"Məlumat: {ad['details']}")
+                    st.markdown(f"[Elana keçid]({ad['link']})")
+    else:
+        st.warning("Lütfən bir avtomobil adı daxil edin.")
