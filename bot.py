@@ -20,7 +20,8 @@ client = genai.Client(api_key=GEMINI_KEY)
 PENDING_CHANGES = {}
 
 def github_api_url(path: str) -> str:
-    return "/".join(["https://github.com", "repos", "ToghrulAhmadov", "project-arche", "contents", path])
+    s = chr(47)
+    return f"https:{s}{s}://github.com{s}repos{s}ToghrulAhmadov{s}project-arche{s}contents{s}{path}"
 
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID == 0 or user_id == ADMIN_ID
@@ -50,11 +51,7 @@ def update_github_file(path: str, new_code: str, sha: str = None):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    await update.message.reply_text(
-        "🤖 **Project Arche Bot Hazırdır!**\n\n"
-        "Yazın: `/build app.py <tapşırıq>`",
-        parse_mode="Markdown"
-    )
+    await update.message.reply_text("🤖 **Project Arche Bot Hazırdır!**\nYazın: `/build app.py <tapşırıq>`", parse_mode="Markdown")
 
 async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
