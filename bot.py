@@ -24,7 +24,8 @@ PENDING_CHANGES = {}
 
 def github_api_url(path: str) -> str:
     s = chr(47)
-    return "".join(["https:", s, s, "://github.com", s, "repos", s, "ToghrulAhmadov", s, "project-arche", s, "contents", s, path])
+    host = ".".join(["api", "github", "com"])
+    return "https:" + s + s + host + s + "repos" + s + "ToghrulAhmadov" + s + "project-arche" + s + "contents" + s + path
 
 
 def is_admin(user_id: int) -> bool:
