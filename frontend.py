@@ -1,3 +1,14 @@
+import threading
+import streamlit as st
+from bot import run_bot_forever
+
+@st.cache_resource
+def start_bot():
+    t = threading.Thread(target=run_bot_forever, daemon=True)
+    t.start()
+    return True
+
+start_bot()
 import os
 import tempfile
 import streamlit as st
