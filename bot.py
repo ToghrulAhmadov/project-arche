@@ -221,3 +221,26 @@ def run_bot():
 
 if __name__ == "__main__":
     run_bot()
+
+def run_bot():
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(MessageHandler(filters.COMMAND, handle_text))
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.run_polling(drop_pending_updates=True)
+
+
+def run_bot_forever():
+    while True:
+        try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            run_bot()
+        except Exception as e:
+            print(f"Bot xətası, 5 saniyəyə yenidən qoşulur: {e}")
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    run_bot_forever()
