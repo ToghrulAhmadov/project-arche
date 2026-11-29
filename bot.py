@@ -63,7 +63,7 @@ async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Yazın: `/build app.py <tapşırıq>`", parse_mode="Markdown")
         return
 
-    target_file = args
+    target_file = args[0]
     task_desc = " ".join(args[1:])
     msg = await update.message.reply_text(f"⏳ `{target_file}` yenilənir...", parse_mode="Markdown")
 
