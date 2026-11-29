@@ -1,16 +1,21 @@
 import os
 import re
+import base64
 import asyncio
-from dotenv import load_dotenv
+import requests
+import streamlit as st
 from google import genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes
 
-load_dotenv("config.env")
+def get_secret(key: str, default: str = "") -> str:
+    return os.getenv(key) or st.secrets.get(key, default)
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-ADMIN_ID = int(os.getenv("TELEGRAM_ADMIN_ID", "0"))
-GEMINI_KEY = os.getenv("GEMINI_API_KEY")
+TELEGRAM_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
+ADMIN_ID = int(get_secret("TELEGRAM_ADMIN_ID", "0"))
+GEMINI_KEY = get_secret("GEMINI_API_KEY")
+GITHUB_TOKEN = get_secret("GITHUB_TOKEN")
+GITHUB_REPO = "ToghrulAhmadov/project-arche"
 
 client = genai.Client(api_key=GEMINI_KEY)
 PENDING_CHANGES = {}
@@ -18,114 +23,105 @@ PENDING_CHANGES = {}
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID == 0 or user_id == ADMIN_ID
 
+def get_github_file(path: str):
+    url = f"https://github.com{GITHUB_REPO}/contents/{path}"
+    headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
+    r = requests.get(url, headers=headers, timeout=15)
+    if r.status_code == 200:
+        data = r.json()
+        content = base64.b64decode(data["content"]).decode("utf-8")
+        return content, data["sha"]
+    return "", None
+
+def update_github_file(path: str, new_code: str, sha: str = None):
+    url = f"https://github.com{GITHUB_REPO}/contents/{path}"
+    headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
+    payload = {
+        "message": f"Bot update: {path}",
+        "content": base64.b64encode(new_code.encode("utf-8")).decode("utf-8")
+    }
+    if sha:
+        payload["sha"] = sha
+    r = requests.put(url, json=payload, headers=headers, timeout=15)
+    return r.status_code in (200, 201)
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
     await update.message.reply_text(
-        "🤖 **Project Arche Avtonom İdarəetmə Mərkəzi**\n\n"
-        "Komandalar:\n"
-        "• `/build <fayl_adı> <tapşırıq>` — AI agentinə kod yazdır və faylı yenilə\n"
-        "  _Məsələn:_ `/build frontend.py düymə xətasını düzəlt və dizaynı gözəlləşdir`\n"
-        "• `/status` — Layihədəki faylları göstər",
+        "🤖 **Project Arche Bot Hazırdır!**\n\n"
+        "Yazın: `/build app.py <nə dəyişmək lazımdır>`\n"
+        "Kodu yeniləyib sizə xəbər verəcəyəm!",
         parse_mode="Markdown"
     )
-
-async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-    files = [f for f in os.listdir(".") if f.endswith(".py")]
-    await update.message.reply_text("📂 Layihə faylları:\n" + "\n".join(f"• `{f}`" for f in files), parse_mode="Markdown")
 
 async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-
     args = context.args
     if len(args) < 2:
-        await update.message.reply_text("⚠️ İstifadə qaydası:\n`/build frontend.py <nə etmək lazımdır>`", parse_mode="Markdown")
+        await update.message.reply_text("⚠️ Yazın: `/build app.py <tapşırıq>`", parse_mode="Markdown")
         return
 
-    target_file = args[0]
+    target_file = args
     task_desc = " ".join(args[1:])
+    msg = await update.message.reply_text(f"⏳ `{target_file}` yenilənir...", parse_mode="Markdown")
 
-    if not target_file.endswith(".py"):
-        await update.message.reply_text("⚠️ Yalnız `.py` faylları yenilənə bilər (məsələn: `frontend.py` və ya `app.py`).", parse_mode="Markdown")
-        return
-
-    existing_code = ""
-    if os.path.exists(target_file):
-        with open(target_file, "r", encoding="utf-8") as f:
-            existing_code = f.read()
-
-    msg = await update.message.reply_text(f"⏳ Developer Agent `{target_file}` üzərində işləyir...", parse_mode="Markdown")
-
+    existing_code, sha = await asyncio.to_thread(get_github_file, target_file)
     prompt = (
-        f"Sən Project Arche layihəsinin Senior Python Developer agentisən.\n"
-        f"Hədəf fayl: {target_file}\n"
-        f"İstifadəçinin tapşırığı: {task_desc}\n\n"
-        f"QAYDALAR:\n"
-        f"1. Yalnız tam, işlək, xətasız Python kodu qaytar.\n"
-        f"2. Streamlit versiyası köhnə olduğu üçün st.image() içində 'use_column_width=True' istifadə et, st.button() içində isə 'use_container_width' və ya 'use_column_width' YAZMA.\n"
-        f"3. Heç bir izahat yazma, yalnız ```python ... ``` bloku içində tam fayl kodunu ver.\n\n"
-        f"Mövcud faylın kodu:\n```python\n{existing_code}\n```"
+        f"Sən Senior Python Developer agentisən. Fayl: {target_file}\nTapşırıq: {task_desc}\n"
+        f"Qayda: Yalnız işlək tam Python kodu qaytar (```python ... ``` bloku içində).\n"
+        f"Streamlit-də st.image() üçün 'use_column_width=True' yaz, st.button() üçün ölçü parametri yazma.\n"
+        f"Mövcud kod:\n```python\n{existing_code}\n```"
     )
 
     try:
-        response = await asyncio.to_thread(
-            client.models.generate_content,
-            model="gemini-3.5-flash",
-            contents=prompt
-        )
+        response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash", contents=prompt)
         raw = response.text or ""
         match = re.search(r"```python\s*(.*?)\s*```", raw, re.DOTALL)
         new_code = match.group(1) if match else raw.strip()
 
         req_id = str(update.message.message_id)
-        PENDING_CHANGES[req_id] = {"file": target_file, "code": new_code}
+        PENDING_CHANGES[req_id] = {"file": target_file, "code": new_code, "sha": sha}
 
         keyboard = [[
-            InlineKeyboardButton("✅ Təsdiqlə və Yaz", callback_data=f"approve_{req_id}"),
+            InlineKeyboardButton("✅ Təsdiqlə və Yenilə", callback_data=f"approve_{req_id}"),
             InlineKeyboardButton("❌ Ləğv et", callback_data=f"reject_{req_id}")
         ]]
         await msg.edit_text(
-            f"✅ Developer Agent `{target_file}` üçün yeni kodu hazırladı ({len(new_code)} simvol).\n"
-            f"Fayla yazılsın?",
+            f"✅ `{target_file}` hazırdır ({len(new_code)} simvol). Təsdiqləyirsiniz?",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown"
         )
     except Exception as e:
-        await msg.edit_text(f"❌ Xəta baş verdi: {e}")
+        await msg.edit_text(f"❌ Xəta: {e}")
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-
     if not is_admin(query.from_user.id):
         return
 
     action, req_id = query.data.split("_", 1)
     item = PENDING_CHANGES.pop(req_id, None)
-
     if not item:
-        await query.edit_message_text("⚠️ Bu sorğunun vaxtı bitib.")
+        await query.edit_message_text("⚠️ Vaxtı bitib.")
         return
 
     if action == "approve":
-        with open(item["file"], "w", encoding="utf-8") as f:
-            f.write(item["code"])
-        await query.edit_message_text(
-            f"🚀 `{item['file']}` uğurla yeniləndi!\n"
-            f"Brauzerdə səhifəni yeniləyib nəticəyə baxa bilərsiniz.",
-            parse_mode="Markdown"
-        )
+        ok = await asyncio.to_thread(update_github_file, item["file"], item["code"], item["sha"])
+        if ok:
+            await query.edit_message_text(f"🚀 `{item['file']}` yeniləndi! Saytda yoxlaya bilərsiniz.", parse_mode="Markdown")
+        else:
+            await query.edit_message_text("❌ GitHub xətası! GITHUB_TOKEN yoxlayın.")
     else:
-        await query.edit_message_text("🛑 Dəyişiklik ləğv edildi.")
+        await query.edit_message_text("🛑 Ləğv edildi.")
 
-if __name__ == "__main__":
+def run_bot_forever():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("build", build_cmd))
     app.add_handler(CallbackQueryHandler(button_callback))
-    print("🤖 Project Arche Avtonom Bot işə düşdü...")
-    app.run_polling()
+    app.run_polling(stop_signals=None)
