@@ -1,0 +1,7 @@
+google-genai
+streamlit
+requests
+beautifulsoup4
+pillow
+python-dotenv
+python-telegram-bot
