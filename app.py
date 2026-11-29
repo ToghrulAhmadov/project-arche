@@ -21,6 +21,7 @@ session = requests.Session()
 session.headers.update(HEADERS)
 
 CACHE = {}
+MAKES_MODELS_CACHE = {}
 
 POPULAR_CARS = [
     "Hyundai Elantra", "Hyundai Sonata", "Hyundai Tucson", "Hyundai Santa Fe", "Hyundai Accent",
@@ -34,6 +35,126 @@ POPULAR_CARS = [
     "Nissan Sunny", "Nissan X-Trail", "Nissan Tiida",
     "Opel Astra", "Opel Vectra"
 ]
+
+def load_turbo_options():
+    """Turbo.az səhifəsindən marka (q_make) və model (q_model) ID-lərini dinamik çəkir və keşləyir."""
+    if MAKES_MODELS_CACHE.get("data"):
+        return MAKES_MODELS_CACHE["data"]
+
+    makes = {}       # make_lower -> (make_id, make_canonical_name)
+    models = {}      # (make_id, model_lower) -> model_id
+    all_models = {}  # model_lower -> list of (make_id, model_id)
+
+    try:
+        resp = session.get("https://turbo.az/autos", timeout=5)
+        soup = BeautifulSoup(resp.text, "lxml")
+    except Exception:
+        try:
+            resp = session.get("https://turbo.az", timeout=5)
+            soup = BeautifulSoup(resp.text, "html.parser")
+        except Exception:
+            soup = None
+
+    if soup:
+        # Markaları <select id="q_make"> və ya <select name="q[make][]"> teqindən çıxarırıq
+        make_select = soup.find("select", id="q_make") or soup.find("select", attrs={"name": "q[make][]"})
+        if make_select:
+            for opt in make_select.find_all("option"):
+                val = opt.get("value", "").strip()
+                text = opt.get_text(strip=True)
+                if val and val != "0" and text:
+                    makes[text.lower()] = (val, text)
+
+        # Modelləri <select id="q_model"> teqindən və atributlarından/optgroup-lardan çıxarırıq
+        model_select = soup.find("select", id="q_model") or soup.find("select", attrs={"name": "q[model][]"})
+        if model_select:
+            current_make_id = None
+            for child in model_select.children:
+                if child.name == "optgroup":
+                    current_make_id = child.get("data-id") or child.get("label")
+                    opts = child.find_all("option")
+                elif child.name == "option":
+                    opts = [child]
+                else:
+                    continue
+
+                for opt in opts:
+                    val = opt.get("value", "").strip()
+                    text = opt.get_text(strip=True)
+                    m_id = (
+                        opt.get("data-make") or 
+                        opt.get("data-parent") or 
+                        opt.get("data-make-id") or 
+                        opt.get("parent-id") or 
+                        current_make_id
+                    )
+                    if not m_id and opt.get("class"):
+                        cls = " ".join(opt.get("class"))
+                        m = re.search(r"(?:v|make|parent)[_-]?(\d+)", cls)
+                        if m:
+                            m_id = m.group(1)
+
+                    if val and val != "0" and text:
+                        text_lower = text.lower()
+                        if m_id:
+                            models[(str(m_id), text_lower)] = val
+                        if text_lower not in all_models:
+                            all_models[text_lower] = []
+                        all_models[text_lower].append((str(m_id) if m_id else "", val))
+
+    data = {
+        "makes": makes,
+        "models": models,
+        "all_models": all_models
+    }
+    MAKES_MODELS_CACHE["data"] = data
+    return data
+
+def resolve_make_and_model_ids(query_str: str):
+    """Verilmiş sorğudan Marka və Model ID-lərini tapır."""
+    options = load_turbo_options()
+    makes = options["makes"]
+    models = options["models"]
+    all_models = options["all_models"]
+
+    q_lower = query_str.strip().lower()
+    
+    found_make_id = None
+    found_make_name = None
+    remaining_query = q_lower
+
+    # Əvvəlcə Markanı müəyyən edirik (uzunluğa görə çeşidlənib)
+    sorted_makes = sorted(makes.items(), key=lambda x: len(x[0]), reverse=True)
+    for mk_lower, (mk_id, mk_canonical) in sorted_makes:
+        if q_lower.startswith(mk_lower):
+            found_make_id = mk_id
+            found_make_name = mk_canonical
+            remaining_query = q_lower[len(mk_lower):].strip()
+            break
+
+    found_model_id = None
+
+    # Əgər Marka tapılıbsa, həmin markaya aid modeli axtarırıq
+    if found_make_id and remaining_query:
+        if (found_make_id, remaining_query) in models:
+            found_model_id = models[(found_make_id, remaining_query)]
+        else:
+            make_models = {k[1]: v for k, v in models.items() if k[0] == found_make_id}
+            if make_models:
+                matches = difflib.get_close_matches(remaining_query, list(make_models.keys()), n=1, cutoff=0.5)
+                if matches:
+                    found_model_id = make_models[matches[0]]
+
+    # Əgər Marka/Model hələ tapılmayıbsa, birbaşa model adı üzrə axtarırıq
+    if not found_model_id and not found_make_id:
+        if q_lower in all_models and all_models[q_lower]:
+            found_make_id, found_model_id = all_models[q_lower][0]
+        else:
+            matches = difflib.get_close_matches(q_lower, list(all_models.keys()), n=1, cutoff=0.5)
+            if matches and all_models[matches[0]]:
+                found_make_id, found_model_id = all_models[matches[0]][0]
+
+    return found_make_id, found_model_id
 
 def parse_car_query(car_query: str):
     year_match = re.search(r"\b(19\d{2}|20\d{2})\b", car_query)
@@ -85,13 +206,22 @@ def correct_car_name(raw_query: str) -> str:
 
 def _fetch_turbo(query_str: str):
     model_name, target_year = parse_car_query(query_str)
-    base_url = "https://turbo.az"
-    params = {"q[keywords]": model_name}
+    base_url = "https://turbo.az/autos"
+    
+    make_id, model_id = resolve_make_and_model_ids(model_name)
+    
+    params = {}
+    if make_id:
+        params["q[make][]"] = make_id
+    if model_id:
+        params["q[model][]"] = model_id
+    if not make_id and not model_id:
+        params["q[keywords]"] = model_name
+
     if target_year:
         params["q[year_from]"] = str(target_year - 1)
         params["q[year_to]"] = str(target_year + 1)
 
-    # HTTP sorğusunun müddətini ölçürük (5 saniyə timeout və Session istifadə olunur)
     t_http_start = time.perf_counter()
     try:
         response = session.get(base_url, params=params, timeout=5)
@@ -102,7 +232,6 @@ def _fetch_turbo(query_str: str):
         final_url = base_url
     turbo_http_sec = time.perf_counter() - t_http_start
 
-    # HTML parse müddətini ölçürük (Sürətli lxml parser üstünlük təşkil edir, fallback html.parser)
     t_parse_start = time.perf_counter()
     try:
         soup = BeautifulSoup(html_text, "lxml")
@@ -111,14 +240,13 @@ def _fetch_turbo(query_str: str):
 
     ads = []
     prices_azn = []
-    keywords = [w.lower() for w in model_name.split() if len(w) > 1]
 
     for item in soup.select(".products-i"):
         name_el = item.select_one(".products-i__name")
         price_el = item.select_one(".products-i__price")
         attr_el = item.select_one(".products-i__attributes")
         link_el = item.select_one("a.products-i__link")
-        img_el = item.select_one(".products-i__top img")
+        img_el = item.select_one(".products-i__top img") or item.select_one("img")
 
         if not (name_el and price_el):
             continue
@@ -126,11 +254,8 @@ def _fetch_turbo(query_str: str):
         title = name_el.get_text(strip=True)
         attrs = attr_el.get_text(strip=True) if attr_el else ""
 
-        if not all(k in title.lower() for k in keywords):
-            continue
-
         if target_year:
-            ad_year_match = re.search(r"\b(19\d{2}|20\d{2})\b", attrs)
+            ad_year_match = re.search(r"\b(19\d{2}|20\d{2})\b", attrs + " " + title)
             if ad_year_match:
                 ad_year = int(ad_year_match.group(1))
                 if abs(ad_year - target_year) > 2:
@@ -139,7 +264,9 @@ def _fetch_turbo(query_str: str):
         price_text = price_el.get_text(strip=True)
         href = link_el["href"] if link_el and link_el.has_attr("href") else ""
         link = "https://turbo.az" + href if href.startswith("/") else final_url
-        img_url = img_el["src"] if img_el and img_el.has_attr("src") else ""
+        img_url = ""
+        if img_el:
+            img_url = img_el.get("src") or img_el.get("data-src") or ""
 
         digits = re.sub(r"[^\d]", "", price_text)
         if digits:
