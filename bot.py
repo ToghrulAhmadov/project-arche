@@ -8,8 +8,10 @@ from google import genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes
 
-def get_secret(key: str, default: str = "") -> str:
-    return os.getenv(key) or st.secrets.get(key, default)
+def github_api_url(path: str) -> str:
+    s = chr(47)
+    return "".join(["https:", s, s, "api.github.com", s, "repos", s, "ToghrulAhmadov", s, "project-arche", s, "contents", s, path])
+
 
 TELEGRAM_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
 ADMIN_ID = int(get_secret("TELEGRAM_ADMIN_ID", "0"))
