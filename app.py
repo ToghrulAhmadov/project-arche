@@ -1,141 +1,127 @@
 import os
 import re
+import base64
+import asyncio
 import requests
-from bs4 import BeautifulSoup
-from dotenv import load_dotenv
+import streamlit as st
 from google import genai
-from PIL import Image
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes
 
-load_dotenv("config.env")
+def get_secret(key: str, default: str = "") -> str:
+    return os.getenv(key) or st.secrets.get(key, default)
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Accept-Language": "az,en;q=0.9"
-}
+TELEGRAM_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
+ADMIN_ID = int(get_secret("TELEGRAM_ADMIN_ID", "0"))
+GEMINI_KEY = get_secret("GEMINI_API_KEY")
+GITHUB_TOKEN = get_secret("GITHUB_TOKEN")
+GITHUB_REPO = "ToghrulAhmadov/project-arche"
 
-def get_gemini_client():
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY tapılmadı. Zəhmət olmasa config.env faylını yoxlayın.")
-    return genai.Client(api_key=api_key)
+client = genai.Client(api_key=GEMINI_KEY)
+PENDING_CHANGES = {}
 
-def parse_car_query(car_query: str):
-    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", car_query)
-    target_year = int(year_match.group(1)) if year_match else None
-    model_name = re.sub(r"\b(19\d{2}|20\d{2})\b", "", car_query).strip()
-    return model_name, target_year
+def is_admin(user_id: int) -> bool:
+    return ADMIN_ID == 0 or user_id == ADMIN_ID
 
-def scrape_turbo_az(car_query: str):
-    corrected_car = car_query
-    try:
-        client = get_gemini_client()
-        prompt = (
-            f"Aşağıdakı avtomobil adındakı hərf və ya yazılış səhvlərini düzəlt və mətni rəsmi 'Marka Model İl' formatına çevir: '{car_query}'. "
-            "Əgər il daxil edilməyibsə, yalnız 'Marka Model' formatında ver. "
-            "Cavab olaraq yalnız və yalnız düzəldilmiş adı yaz, başqa heç bir söz, izah və durğu işarəsi əlavə etmə."
-        )
-        resp = client.models.generate_content(
-            model="gemini-3.5-flash",
-            contents=prompt
-        )
-        if resp.text:
-            corrected_car = resp.text.strip()
-    except Exception:
-        corrected_car = car_query
+def get_github_file(path: str):
+    url = f"https://github.com{GITHUB_REPO}/contents/{path}"
+    headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
+    r = requests.get(url, headers=headers, timeout=15)
+    if r.status_code == 200:
+        data = r.json()
+        content = base64.b64decode(data["content"]).decode("utf-8")
+        return content, data["sha"]
+    return "", None
 
-    model_name, target_year = parse_car_query(corrected_car)
-    base_url = "/".join(["https://turbo.az", "autos"])
-    
-    params = {"q[keywords]": model_name}
-    if target_year:
-        params["q[year_from]"] = str(target_year - 1)
-        params["q[year_to]"] = str(target_year + 1)
-
-    response = requests.get(base_url, params=params, headers=HEADERS, timeout=15)
-    soup = BeautifulSoup(response.text, "html.parser")
-
-    ads = []
-    prices_azn = []
-    keywords = [w.lower() for w in model_name.split() if len(w) > 1]
-
-    for item in soup.select(".products-i"):
-        name_el = item.select_one(".products-i__name")
-        price_el = item.select_one(".products-i__price")
-        attr_el = item.select_one(".products-i__attributes")
-        link_el = item.select_one("a.products-i__link")
-        img_el = item.select_one(".products-i__top img")
-
-        if not (name_el and price_el):
-            continue
-
-        title = name_el.get_text(strip=True)
-        attrs = attr_el.get_text(strip=True) if attr_el else ""
-
-        if not all(k in title.lower() for k in keywords):
-            continue
-
-        if target_year:
-            ad_year_match = re.search(r"\b(19\d{2}|20\d{2})\b", attrs)
-            if ad_year_match:
-                ad_year = int(ad_year_match.group(1))
-                if abs(ad_year - target_year) > 2:
-                    continue
-
-        price_text = price_el.get_text(strip=True)
-        href = link_el["href"] if link_el and link_el.has_attr("href") else ""
-        link = "https://turbo.az" + href if href.startswith("/") else response.url
-        img_url = img_el["src"] if img_el and img_el.has_attr("src") else ""
-
-        digits = re.sub(r"[^\d]", "", price_text)
-        if digits:
-            val = int(digits)
-            if "$" in price_text or "USD" in price_text:
-                val = int(val * 1.7)
-            prices_azn.append(val)
-
-        ads.append({
-            "title": title,
-            "price": price_text,
-            "details": attrs,
-            "link": link,
-            "image": img_url
-        })
-
-        if len(ads) >= 12:
-            break
-
-    avg_price = int(sum(prices_azn) / len(prices_azn)) if prices_azn else 0
-    min_price = min(prices_azn) if prices_azn else 0
-    max_price = max(prices_azn) if prices_azn else 0
-
-    return {
-        "car": car_query,
-        "corrected_car": corrected_car,
-        "average_price_azn": avg_price,
-        "min_price_azn": min_price,
-        "max_price_azn": max_price,
-        "ads": ads,
-        "search_url": response.url
+def update_github_file(path: str, new_code: str, sha: str = None):
+    url = f"https://github.com{GITHUB_REPO}/contents/{path}"
+    headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
+    payload = {
+        "message": f"Bot update: {path}",
+        "content": base64.b64encode(new_code.encode("utf-8")).decode("utf-8")
     }
+    if sha:
+        payload["sha"] = sha
+    r = requests.put(url, json=payload, headers=headers, timeout=15)
+    return r.status_code in (200, 201)
 
-def identify_car_from_image(image_path: str) -> str:
-    client = get_gemini_client()
-    with Image.open(image_path) as img:
-        prompt = (
-            "Bu şəkildəki avtomobili analiz et. "
-            "Yalnız bu formatda cavab ver: Marka Model İl (Məsələn: Hyundai Elantra 2018). "
-            "Başqa heç bir söz yazma."
-        )
-        response = client.models.generate_content(
-            model="gemini-3.5-flash",
-            contents=[img, prompt]
-        )
-    return (response.text or "").strip()
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    await update.message.reply_text(
+        "🤖 **Project Arche Bot Hazırdır!**\n\n"
+        "Yazın: `/build app.py <nə dəyişmək lazımdır>`\n"
+        "Kodu yeniləyib sizə xəbər verəcəyəm!",
+        parse_mode="Markdown"
+    )
 
-if __name__ == "__main__":
-    res = scrape_turbo_az("Hunday Elntra 2018")
-    print(f"🔗 Sorğu URL: {res['search_url']}")
-    print(f"🚗 Axtarılan: {res['car']} | Düzəldilmiş ad: {res['corrected_car']} | Tapılan dəqiq elan: {len(res['ads'])}")
-    print(f"💰 Orta bazar qiyməti: ~{res['average_price_azn']:,} AZN (Min: {res['min_price_azn']:,} - Maks: {res['max_price_azn']:,})".replace(",", " "))
-    for idx, ad in enumerate(res["ads"][:6], 1):
-        print(f"{idx}. {ad['title']} | {ad['details']} | {ad['price']}")
+async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        return
+    args = context.args
+    if len(args) < 2:
+        await update.message.reply_text("⚠️ Yazın: `/build app.py <tapşırıq>`", parse_mode="Markdown")
+        return
+
+    target_file = args
+    task_desc = " ".join(args[1:])
+    msg = await update.message.reply_text(f"⏳ `{target_file}` yenilənir...", parse_mode="Markdown")
+
+    existing_code, sha = await asyncio.to_thread(get_github_file, target_file)
+    prompt = (
+        f"Sən Senior Python Developer agentisən. Fayl: {target_file}\nTapşırıq: {task_desc}\n"
+        f"Qayda: Yalnız işlək tam Python kodu qaytar (```python ... ``` bloku içində).\n"
+        f"Streamlit-də st.image() üçün 'use_column_width=True' yaz, st.button() üçün ölçü parametri yazma.\n"
+        f"Mövcud kod:\n```python\n{existing_code}\n```"
+    )
+
+    try:
+        response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash", contents=prompt)
+        raw = response.text or ""
+        match = re.search(r"```python\s*(.*?)\s*```", raw, re.DOTALL)
+        new_code = match.group(1) if match else raw.strip()
+
+        req_id = str(update.message.message_id)
+        PENDING_CHANGES[req_id] = {"file": target_file, "code": new_code, "sha": sha}
+
+        keyboard = [[
+            InlineKeyboardButton("✅ Təsdiqlə və Yenilə", callback_data=f"approve_{req_id}"),
+            InlineKeyboardButton("❌ Ləğv et", callback_data=f"reject_{req_id}")
+        ]]
+        await msg.edit_text(
+            f"✅ `{target_file}` hazırdır ({len(new_code)} simvol). Təsdiqləyirsiniz?",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        await msg.edit_text(f"❌ Xəta: {e}")
+
+async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not is_admin(query.from_user.id):
+        return
+
+    action, req_id = query.data.split("_", 1)
+    item = PENDING_CHANGES.pop(req_id, None)
+    if not item:
+        await query.edit_message_text("⚠️ Vaxtı bitib.")
+        return
+
+    if action == "approve":
+        ok = await asyncio.to_thread(update_github_file, item["file"], item["code"], item["sha"])
+        if ok:
+            await query.edit_message_text(f"🚀 `{item['file']}` yeniləndi! Saytda yoxlaya bilərsiniz.", parse_mode="Markdown")
+        else:
+            await query.edit_message_text("❌ GitHub xətası! GITHUB_TOKEN yoxlayın.")
+    else:
+        await query.edit_message_text("🛑 Ləğv edildi.")
+
+def run_bot_forever():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("build", build_cmd))
+    app.add_handler(CallbackQueryHandler(button_callback))
+    app.run_polling(stop_signals=None)
