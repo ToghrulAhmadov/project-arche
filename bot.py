@@ -64,7 +64,7 @@ def run_qa_tests(target_file: str, code: str):
     Autonomous QA Tester Agent:
     1. Sintaksis yoxlaması (compile).
     2. Müvəqqəti modul kimi yüklənməsi və icrası.
-    3. app.py faylı üçün scrape_turbo_az funksiyasının test edilməsi və vaxtın ölçülməsi.
+    3. app.py faylı üçün scrape_turbo_az("Kia Sorento 2013") funksiyasının test edilməsi (elan sayı >= 1, sürət < 5s).
     """
     start_time = time.time()
     
@@ -72,28 +72,47 @@ def run_qa_tests(target_file: str, code: str):
     try:
         compile(code, target_file, "exec")
     except Exception as e:
-        return False, f"Sintaksis Xətası (Compile Error):\n{e}", 0.0
+        return False, f"Sintaksis Xətası (Compile Error):\n{e}", round(time.time() - start_time, 2)
 
     # 2. Dinamik modul yükləməsi və icra testi
     try:
-        mod_name = f"qa_temp_{target_file.replace('.', '_')}"
+        mod_name = f"qa_temp_{int(time.time())}_{target_file.replace('.', '_')}"
         module = types.ModuleType(mod_name)
         module.__file__ = target_file
         
         # Modul kontekstində kodu icra edirik
         exec(code, module.__dict__)
 
-        # 3. Target test: app.py faylında scrape_turbo_az funksiyasının testi
+        # 3. Real test: app.py faylında scrape_turbo_az funksiyasının testi
         if target_file == "app.py" and hasattr(module, "scrape_turbo_az"):
             scrape_fn = getattr(module, "scrape_turbo_az")
             if callable(scrape_fn):
+                t0 = time.time()
+                query = "Kia Sorento 2013"
+                
                 if asyncio.iscoroutinefunction(scrape_fn):
-                    asyncio.run(scrape_fn())
+                    results = asyncio.run(scrape_fn(query))
                 else:
-                    scrape_fn()
+                    try:
+                        results = scrape_fn(query)
+                    except TypeError:
+                        results = scrape_fn()
+
+                t_exec = round(time.time() - t0, 2)
+
+                # Sürət yoxlanışı (5 saniyədən az olmalıdır)
+                if t_exec >= 5.0:
+                    return False, f"Test uğursuz: İcra müddəti çox uzundur ({t_exec}s >= 5.0s)", t_exec
+
+                # Elan sayı yoxlanışı (ən az 1 elan tapılmalıdır)
+                if not results or (isinstance(results, (list, tuple, dict)) and len(results) == 0):
+                    return False, f"Test uğursuz: 0 elan tapıldı (Axtarış: '{query}')", t_exec
+
+                count = len(results) if isinstance(results, (list, tuple, dict)) else 1
+                return True, f"Uğurlu! {count} elan tapıldı. İcra sürəti: {t_exec} saniyə.", t_exec
 
         elapsed_time = round(time.time() - start_time, 2)
-        return True, "Bütün testlər uğurla keçdi.", elapsed_time
+        return True, "Bütün sintaksis və icra testləri uğurla keçdi.", elapsed_time
     except Exception as e:
         elapsed_time = round(time.time() - start_time, 2)
         err_msg = f"İcra Xətası (Runtime Error):\n{e}\n\nTraceback:\n{traceback.format_exc()}"
@@ -118,8 +137,8 @@ async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Yazın: `/build app.py <tapşırıq>`", parse_mode="Markdown")
         return
 
-    target_file = next(iter(args))
-    task_desc = " ".join(list(args)[1:])
+    target_file = args[0]
+    task_desc = " ".join(args[1:])
     msg = await update.message.reply_text(f"⏳ `{target_file}` faylı işlənir...", parse_mode="Markdown")
 
     try:
@@ -131,11 +150,13 @@ async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         test_passed = False
         exec_time = 0.0
         final_code = ""
+        qa_details = ""
+        attempt = 1
 
         for attempt in range(1, max_attempts + 1):
             await msg.edit_text(f"🤖 **Developer Agent** kodu yazır/düzəldir... (Cəhd {attempt}/{max_attempts})", parse_mode="Markdown")
 
             if attempt == 1:
                 prompt = (
-                    f"Sən Senior Python Developer agentisən. Fayl: {target_file}\nTapşırıq: {task_desc}\n"
-                    f"Qayda: Yalnız işlək tam Python kodu qaytar (
+                    f"Sən Senior Python Developer agentisən. Fayl: {target_file}\n"
+                    f"Mövcud kod:\n
