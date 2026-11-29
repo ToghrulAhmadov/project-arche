@@ -1,6 +1,7 @@
 import difflib
 import os
 import re
+import time
 import requests
 import streamlit as st
 from bs4 import BeautifulSoup
@@ -14,6 +15,10 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept-Language": "az,en;q=0.9"
 }
+
+# HTTP Performansı üçün Session və Connection Pooling optimallaşdırılması
+session = requests.Session()
+session.headers.update(HEADERS)
 
 CACHE = {}
 
@@ -86,8 +91,23 @@ def _fetch_turbo(query_str: str):
         params["q[year_from]"] = str(target_year - 1)
         params["q[year_to]"] = str(target_year + 1)
 
-    response = requests.get(base_url, params=params, headers=HEADERS, timeout=15)
-    soup = BeautifulSoup(response.text, "html.parser")
+    # HTTP sorğusunun müddətini ölçürük (5 saniyə timeout və Session istifadə olunur)
+    t_http_start = time.perf_counter()
+    try:
+        response = session.get(base_url, params=params, timeout=5)
+        html_text = response.text
+        final_url = response.url
+    except Exception:
+        html_text = ""
+        final_url = base_url
+    turbo_http_sec = time.perf_counter() - t_http_start
+
+    # HTML parse müddətini ölçürük (Sürətli lxml parser üstünlük təşkil edir, fallback html.parser)
+    t_parse_start = time.perf_counter()
+    try:
+        soup = BeautifulSoup(html_text, "lxml")
+    except Exception:
+        soup = BeautifulSoup(html_text, "html.parser")
 
     ads = []
     prices_azn = []
@@ -118,7 +138,7 @@ def _fetch_turbo(query_str: str):
 
         price_text = price_el.get_text(strip=True)
         href = link_el["href"] if link_el and link_el.has_attr("href") else ""
-        link = "https://turbo.az" + href if href.startswith("/") else response.url
+        link = "https://turbo.az" + href if href.startswith("/") else final_url
         img_url = img_el["src"] if img_el and img_el.has_attr("src") else ""
 
         digits = re.sub(r"[^\d]", "", price_text)
@@ -139,56 +159,108 @@ def _fetch_turbo(query_str: str):
         if len(ads) >= 12:
             break
 
+    html_parse_sec = time.perf_counter() - t_parse_start
+
     avg_price = int(sum(prices_azn) / len(prices_azn)) if prices_azn else 0
     min_price = min(prices_azn) if prices_azn else 0
     max_price = max(prices_azn) if prices_azn else 0
 
-    return {
+    res = {
         "car": query_str,
         "average_price_azn": avg_price,
         "min_price_azn": min_price,
         "max_price_azn": max_price,
         "ads": ads,
-        "search_url": response.url
+        "search_url": final_url
     }
 
+    return res, turbo_http_sec, html_parse_sec
+
 def scrape_turbo_az(car_query: str):
+    start_total = time.perf_counter()
     key = car_query.strip().lower()
+
     if key in CACHE:
         return CACHE[key]
 
+    turbo_http_sec = 0.0
+    html_parse_sec = 0.0
+    ai_correction_sec = 0.0
+
     # AI çağırmadan 0.001 saniyəyə difflib ilə ən yaxın avtomobil adını alırıq
     suggested = suggest_car_name(car_query)
-    result = _fetch_turbo(suggested)
+    result, h_sec, p_sec = _fetch_turbo(suggested)
+    turbo_http_sec += h_sec
+    html_parse_sec += p_sec
 
     if suggested.lower() != key:
         result["corrected_car"] = suggested
 
     if not result["ads"] and suggested.lower() != key:
-        result = _fetch_turbo(car_query)
+        res_orig, h_sec, p_sec = _fetch_turbo(car_query)
+        turbo_http_sec += h_sec
+        html_parse_sec += p_sec
+        result = res_orig
 
     if not result["ads"]:
+        t_ai_start = time.perf_counter()
         corrected = correct_car_name(car_query)
+        t_ai_end = time.perf_counter()
+        ai_correction_sec += (t_ai_end - t_ai_start)
+
         if corrected.lower() != key:
-            result = _fetch_turbo(corrected)
+            res_corr, h_sec, p_sec = _fetch_turbo(corrected)
+            turbo_http_sec += h_sec
+            html_parse_sec += p_sec
+            result = res_corr
             result["corrected_car"] = corrected
+
+    total_sec = time.perf_counter() - start_total
+
+    result["timings"] = {
+        "turbo_http_sec": round(turbo_http_sec, 4),
+        "html_parse_sec": round(html_parse_sec, 4),
+        "ai_correction_sec": round(ai_correction_sec, 4),
+        "total_sec": round(total_sec, 4)
+    }
 
     CACHE[key] = result
     return result
 
-def identify_car_from_image(image_path: str) -> str:
-    client = get_gemini_client()
-    with Image.open(image_path) as img:
-        prompt = (
-            "Bu şəkildəki avtomobili analiz et. "
-            "Yalnız bu formatda cavab ver: Marka Model İl (Məsələn: Hyundai Elantra 2018). "
-            "Başqa heç bir söz yazma."
-        )
-        response = client.models.generate_content(
-            model="gemini-3.5-flash",
-            contents=[img, prompt]
-        )
-    return (response.text or "").strip()
+def identify_car_from_image(image_path: str) -> dict:
+    start_total = time.perf_counter()
+    turbo_http_sec = 0.0
+    html_parse_sec = 0.0
+    ai_correction_sec = 0.0
+
+    t_ai_start = time.perf_counter()
+    try:
+        client = get_gemini_client()
+        with Image.open(image_path) as img:
+            prompt = (
+                "Bu şəkildəki avtomobili analiz et. "
+                "Yalnız bu formatda cavab ver: Marka Model İl (Məsələn: Hyundai Elantra 2018). "
+                "Başqa heç bir söz yazma."
+            )
+            response = client.models.generate_content(
+                model="gemini-3.5-flash",
+                contents=[img, prompt]
+            )
+            identified_car = (response.text or "").strip()
+    except Exception:
+        identified_car = ""
+    ai_correction_sec = time.perf_counter() - t_ai_start
+    total_sec = time.perf_counter() - start_total
+
+    return {
+        "car": identified_car,
+        "timings": {
+            "turbo_http_sec": round(turbo_http_sec, 4),
+            "html_parse_sec": round(html_parse_sec, 4),
+            "ai_correction_sec": round(ai_correction_sec, 4),
+            "total_sec": round(total_sec, 4)
+        }
+    }
 
 st.set_page_config(page_title="Avtomobil Axtarış Sistemi", layout="wide")
 st.title("Avtomobil Axtarış və Qiymət Analizi")
@@ -208,6 +280,14 @@ if st.button("Axtar"):
             c1.metric("Orta Qiymət", f"{data['average_price_azn']} AZN")
             c2.metric("Min Qiymət", f"{data['min_price_azn']} AZN")
             c3.metric("Maks Qiymət", f"{data['max_price_azn']} AZN")
+
+            if "timings" in data:
+                st.caption(
+                    f"Performans ölçümləri: HTTP: {data['timings']['turbo_http_sec']}s | "
+                    f"HTML Parse: {data['timings']['html_parse_sec']}s | "
+                    f"AI Correction: {data['timings']['ai_correction_sec']}s | "
+                    f"Ümumi: {data['timings']['total_sec']}s"
+                )
 
             st.write("---")
             st.write("### Elanlar")
