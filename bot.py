@@ -4,6 +4,9 @@ import base64
 import asyncio
 import requests
 import streamlit as st
+import types
+import time
+import traceback
 from google import genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes
@@ -56,6 +59,47 @@ def update_github_file(path: str, new_code: str, sha: str = None):
     return r.status_code in (200, 201)
 
 
+def run_qa_tests(target_file: str, code: str):
+    """
+    Autonomous QA Tester Agent:
+    1. Sintaksis yoxlaması (compile).
+    2. Müvəqqəti modul kimi yüklənməsi və icrası.
+    3. app.py faylı üçün scrape_turbo_az funksiyasının test edilməsi və vaxtın ölçülməsi.
+    """
+    start_time = time.time()
+    
+    # 1. Sintaksis yoxlaması
+    try:
+        compile(code, target_file, "exec")
+    except Exception as e:
+        return False, f"Sintaksis Xətası (Compile Error):\n{e}", 0.0
+
+    # 2. Dinamik modul yükləməsi və icra testi
+    try:
+        mod_name = f"qa_temp_{target_file.replace('.', '_')}"
+        module = types.ModuleType(mod_name)
+        module.__file__ = target_file
+        
+        # Modul kontekstində kodu icra edirik
+        exec(code, module.__dict__)
+
+        # 3. Target test: app.py faylında scrape_turbo_az funksiyasının testi
+        if target_file == "app.py" and hasattr(module, "scrape_turbo_az"):
+            scrape_fn = getattr(module, "scrape_turbo_az")
+            if callable(scrape_fn):
+                if asyncio.iscoroutinefunction(scrape_fn):
+                    asyncio.run(scrape_fn())
+                else:
+                    scrape_fn()
+
+        elapsed_time = round(time.time() - start_time, 2)
+        return True, "Bütün testlər uğurla keçdi.", elapsed_time
+    except Exception as e:
+        elapsed_time = round(time.time() - start_time, 2)
+        err_msg = f"İcra Xətası (Runtime Error):\n{e}\n\nTraceback:\n{traceback.format_exc()}"
+        return False, err_msg, elapsed_time
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
@@ -76,65 +120,22 @@ async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     target_file = next(iter(args))
     task_desc = " ".join(list(args)[1:])
-    msg = await update.message.reply_text(f"⏳ `{target_file}` yenilənir...", parse_mode="Markdown")
+    msg = await update.message.reply_text(f"⏳ `{target_file}` faylı işlənir...", parse_mode="Markdown")
 
     try:
         existing_code, sha = await asyncio.to_thread(get_github_file, target_file)
-        prompt = (
-            f"Sən Senior Python Developer agentisən. Fayl: {target_file}\nTapşırıq: {task_desc}\n"
-            f"Qayda: Yalnız işlək tam Python kodu qaytar (```python ... ``` bloku içində).\n"
-            f"Streamlit-də st.image() üçün 'use_column_width=True' yaz, st.button() üçün ölçü parametri yazma.\n"
-            f"Mövcud kod:\n```python\n{existing_code}\n```"
-        )
+        
+        current_code = existing_code
+        last_error = ""
+        max_attempts = 3
+        test_passed = False
+        exec_time = 0.0
+        final_code = ""
 
-        response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash", contents=prompt)
-        raw = response.text or ""
-        match = re.search(r"```python\s*(.*?)\s*```", raw, re.DOTALL)
-        new_code = match.group(1) if match else raw.strip()
+        for attempt in range(1, max_attempts + 1):
+            await msg.edit_text(f"🤖 **Developer Agent** kodu yazır/düzəldir... (Cəhd {attempt}/{max_attempts})", parse_mode="Markdown")
 
-        req_id = str(update.message.message_id)
-        PENDING_CHANGES[req_id] = {"file": target_file, "code": new_code, "sha": sha}
-
-        keyboard = [[
-            InlineKeyboardButton("✅ Təsdiqlə və Yenilə", callback_data=f"approve_{req_id}"),
-            InlineKeyboardButton("❌ Ləğv et", callback_data=f"reject_{req_id}")
-        ]]
-        await msg.edit_text(
-            f"✅ `{target_file}` hazırdır ({len(new_code)} simvol). Təsdiqləyirsiniz?",
-            reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown"
-        )
-    except Exception as e:
-        await msg.edit_text(f"❌ Xəta: {e}")
-
-
-async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if not is_admin(query.from_user.id):
-        return
-
-    action, req_id = query.data.split("_", 1)
-    item = PENDING_CHANGES.pop(req_id, None)
-    if not item:
-        await query.edit_message_text("⚠️ Vaxtı bitib.")
-        return
-
-    if action == "approve":
-        ok = await asyncio.to_thread(update_github_file, item.get("file"), item.get("code"), item.get("sha"))
-        if ok:
-            await query.edit_message_text(f"🚀 `{item.get('file')}` yeniləndi! Saytda yoxlaya bilərsiniz.", parse_mode="Markdown")
-        else:
-            await query.edit_message_text("❌ GitHub xətası! GITHUB_TOKEN yoxlayın.")
-    else:
-        await query.edit_message_text("🛑 Ləğv edildi.")
-
-
-def run_bot_forever():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("build", build_cmd))
-    app.add_handler(CallbackQueryHandler(button_callback))
-    app.run_polling(stop_signals=None)
+            if attempt == 1:
+                prompt = (
+                    f"Sən Senior Python Developer agentisən. Fayl: {target_file}\nTapşırıq: {task_desc}\n"
+                    f"Qayda: Yalnız işlək tam Python kodu qaytar (
