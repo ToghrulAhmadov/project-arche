@@ -15,26 +15,28 @@ TELEGRAM_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
 ADMIN_ID = int(get_secret("TELEGRAM_ADMIN_ID", "0"))
 GEMINI_KEY = get_secret("GEMINI_API_KEY")
 GITHUB_TOKEN = get_secret("GITHUB_TOKEN")
-GITHUB_REPO = "ToghrulAhmadov/project-arche"
 
 client = genai.Client(api_key=GEMINI_KEY)
 PENDING_CHANGES = {}
+
+def github_api_url(path: str) -> str:
+    return "/".join(["https://github.com", "repos", "ToghrulAhmadov", "project-arche", "contents", path])
 
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID == 0 or user_id == ADMIN_ID
 
 def get_github_file(path: str):
-    url = f"https://github.com{GITHUB_REPO}/contents/{path}"
+    url = github_api_url(path)
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
     r = requests.get(url, headers=headers, timeout=15)
     if r.status_code == 200:
         data = r.json()
-        content = base64.b64decode(data["content"]).decode("utf-8")
-        return content, data["sha"]
+        content = base64.b64decode(data.get("content", "")).decode("utf-8")
+        return content, data.get("sha")
     return "", None
 
 def update_github_file(path: str, new_code: str, sha: str = None):
-    url = f"https://github.com{GITHUB_REPO}/contents/{path}"
+    url = github_api_url(path)
     headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
     payload = {
         "message": f"Bot update: {path}",
@@ -50,32 +52,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "🤖 **Project Arche Bot Hazırdır!**\n\n"
-        "Yazın: `/build app.py <nə dəyişmək lazımdır>`\n"
-        "Kodu yeniləyib sizə xəbər verəcəyəm!",
+        "Yazın: `/build app.py <tapşırıq>`",
         parse_mode="Markdown"
     )
 
 async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    args = context.args
+    args = context.args or ()
     if len(args) < 2:
         await update.message.reply_text("⚠️ Yazın: `/build app.py <tapşırıq>`", parse_mode="Markdown")
         return
 
-    target_file = args[0]
-    task_desc = " ".join(args[1:])
+    target_file = next(iter(args))
+    task_desc = " ".join(list(args)[1:])
     msg = await update.message.reply_text(f"⏳ `{target_file}` yenilənir...", parse_mode="Markdown")
 
-    existing_code, sha = await asyncio.to_thread(get_github_file, target_file)
-    prompt = (
-        f"Sən Senior Python Developer agentisən. Fayl: {target_file}\nTapşırıq: {task_desc}\n"
-        f"Qayda: Yalnız işlək tam Python kodu qaytar (```python ... ``` bloku içində).\n"
-        f"Streamlit-də st.image() üçün 'use_column_width=True' yaz, st.button() üçün ölçü parametri yazma.\n"
-        f"Mövcud kod:\n```python\n{existing_code}\n```"
-    )
-
     try:
+        existing_code, sha = await asyncio.to_thread(get_github_file, target_file)
+        prompt = (
+            f"Sən Senior Python Developer agentisən. Fayl: {target_file}\nTapşırıq: {task_desc}\n"
+            f"Qayda: Yalnız işlək tam Python kodu qaytar (```python ... ``` bloku içində).\n"
+            f"Streamlit-də st.image() üçün 'use_column_width=True' yaz, st.button() üçün ölçü parametri yazma.\n"
+            f"Mövcud kod:\n```python\n{existing_code}\n```"
+        )
+
         response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash", contents=prompt)
         raw = response.text or ""
         match = re.search(r"```python\s*(.*?)\s*```", raw, re.DOTALL)
@@ -109,9 +110,9 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "approve":
-        ok = await asyncio.to_thread(update_github_file, item["file"], item["code"], item["sha"])
+        ok = await asyncio.to_thread(update_github_file, item.get("file"), item.get("code"), item.get("sha"))
         if ok:
-            await query.edit_message_text(f"🚀 `{item['file']}` yeniləndi! Saytda yoxlaya bilərsiniz.", parse_mode="Markdown")
+            await query.edit_message_text(f"🚀 `{item.get('file')}` yeniləndi! Saytda yoxlaya bilərsiniz.", parse_mode="Markdown")
         else:
             await query.edit_message_text("❌ GitHub xətası! GITHUB_TOKEN yoxlayın.")
     else:
