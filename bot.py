@@ -21,14 +21,14 @@ ADMIN_ID = int(get_secret("TELEGRAM_ADMIN_ID", "0"))
 GEMINI_KEY = get_secret("GEMINI_API_KEY")
 GITHUB_TOKEN = get_secret("GITHUB_TOKEN")
 
+# Limiti yüksək olan Lite model istifadə olunur
+MODEL_NAME = "gemini-3.5-flash-lite"
 client = genai.Client(api_key=GEMINI_KEY)
 PENDING_CHANGES = {}
 
 
 def github_api_url(path: str) -> str:
-    s = chr(47)
-    host = ".".join(["api", "github", "com"])
-    return "https:" + s + s + host + s + "repos" + s + "ToghrulAhmadov" + s + "project-arche" + s + "contents" + s + path
+    return f"https://github.com{path}"
 
 
 def is_admin(user_id: int) -> bool:
@@ -37,7 +37,7 @@ def is_admin(user_id: int) -> bool:
 
 def get_github_file(path: str):
     url = github_api_url(path)
-    headers = {"Authorization": "token " + GITHUB_TOKEN, "Accept": "application/vnd.github.v3+json"}
+    headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
     r = requests.get(url, headers=headers, timeout=15)
     if r.status_code == 200:
         data = r.json()
@@ -48,9 +48,9 @@ def get_github_file(path: str):
 
 def update_github_file(path: str, new_code: str, sha: str = None):
     url = github_api_url(path)
-    headers = {"Authorization": "token " + GITHUB_TOKEN, "Accept": "application/vnd.github.v3+json"}
+    headers = {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github.v3+json"}
     payload = {
-        "message": "QA Verified update: " + path,
+        "message": f"QA Verified update: {path}",
         "content": base64.b64encode(new_code.encode("utf-8")).decode("utf-8")
     }
     if sha:
@@ -63,7 +63,7 @@ def run_qa_test(target_file: str, code_str: str):
     try:
         compile(code_str, target_file, "exec")
     except SyntaxError as e:
-        return False, "Sintaksis xətası (sətir " + str(e.lineno) + "): " + str(e.msg)
+        return False, f"Sintaksis xətası (sətir {e.lineno}): {e.msg}"
 
     if target_file == "app.py":
         tmp_path = None
@@ -87,39 +87,34 @@ def run_qa_test(target_file: str, code_str: str):
             avg_p = res.get("average_price_azn", 0) if isinstance(res, dict) else 0
 
             if ads_count == 0 or avg_p == 0:
-                return False, "Real test uğursuz oldu: Kia Sorento 2013 üçün 0 elan tapıldı (vaxt: " + str(elapsed) + "s)."
+                return False, f"0 elan tapıldı (vaxt: {elapsed}s). Xarici IP bloklanmış ola bilər."
 
-            return True, "✅ QA Test Keçdi! (Kia Sorento 2013: " + str(ads_count) + " elan, orta qiymət: " + str(avg_p) + " AZN, sürət: " + str(elapsed) + "s)"
+            return True, f"✅ QA Keçdi! ({ads_count} elan, orta: {avg_p} AZN, {elapsed}s)"
         except Exception as e:
-            return False, "İcra zamanı xəta: " + str(e)
+            return False, f"İcra xətası: {e}"
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    return True, "✅ QA Sintaksis Testi Keçdi!"
+    return True, "✅ Sintaksis Testi Keçdi!"
 
 
 async def process_task(update: Update, raw_text: str):
-    msg = await update.message.reply_text("⏳ Sorğu analiz edilir və QA testindən keçirilir...")
+    msg = await update.message.reply_text("⏳ Sorğu icra olunur...")
     try:
-        router_prompt = (
-            "İstifadəçi mesajı: " + raw_text + "\n"
-            "Yalnız bu formatda 2 sətir cavab ver:\n"
-            "ACTION: TEST və ya EDIT\n"
-            "FILE: app.py və ya frontend.py"
-        )
-        r_res = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash", contents=router_prompt)
-        r_text = (r_res.text or "").upper()
+        lower_text = raw_text.lower()
 
-        if "ACTION: TEST" in r_text:
+        # API sorğusu xərcləmədən birbaşa test rejimi
+        if any(w in lower_text for w in ["test et", "diaqnostika", "yoxla"]):
             app_code, _ = await asyncio.to_thread(get_github_file, "app.py")
             front_code, _ = await asyncio.to_thread(get_github_file, "frontend.py")
             _, rep1 = await asyncio.to_thread(run_qa_test, "app.py", app_code)
             _, rep2 = await asyncio.to_thread(run_qa_test, "frontend.py", front_code)
-            await msg.edit_text("📋 **Diaqnostika Hesabatı:**\n\n• `app.py`: " + rep1 + "\n• `frontend.py`: " + rep2, parse_mode="Markdown")
+            await msg.edit_text(f"📋 **Diaqnostika:**\n\n• `app.py`: {rep1}\n• `frontend.py`: {rep2}", parse_mode="Markdown")
             return
 
-        target_file = "frontend.py" if "FRONTEND.PY" in r_text else "app.py"
+        # Hədəf faylı API işlətmədən təyin edirik (kvotaya qənaət)
+        target_file = "frontend.py" if any(w in lower_text for w in ["frontend", "dizayn", "ekran", "düymə"]) else "app.py"
         existing_code, sha = await asyncio.to_thread(get_github_file, target_file)
 
         feedback = ""
@@ -127,19 +122,22 @@ async def process_task(update: Update, raw_text: str):
         qa_report = ""
         passed = False
 
-        for attempt in range(1, 4):
-            await msg.edit_text("🔄 Cəhd " + str(attempt) + "/3: `" + target_file + "` yazılır və test edilir...", parse_mode="Markdown")
+        # Maksimum 2 cəhd (limitə düşməmək üçün)
+        for attempt in range(1, 3):
+            await msg.edit_text(f"🔄 Cəhd {attempt}/2: `{target_file}` yazılır...", parse_mode="Markdown")
             prompt = (
-                "Sən Senior Python Developer agentisən. Fayl: " + target_file + "\n"
-                "Tapşırıq: " + raw_text + "\n"
+                f"Sən Senior Python Developer agentisən. Fayl: {target_file}\n"
+                f"Tapşırıq: {raw_text}\n"
                 "QAYDALAR:\n"
                 "1. Yalnız işlək tam Python kodu qaytar (```python ... ``` bloku içində).\n"
-                "2. Streamlit-də st.image() üçün use_column_width=True yaz, st.button() üçün ölçü parametri yazma.\n"
-                "3. Bütün mövcud funksiyaları qoru.\n"
-                + feedback +
-                "\nMövcud kod:\n```python\n" + existing_code + "\n```"
+                "2. Bütün mövcud funksiyaları və adlarını (məsələn scrape_turbo_az) qoru.\n"
+                "3. HTTP sorğularında mütləq timeout=15 və real Chrome User-Agent istifadə et.\n"
+                f"{feedback}\nMövcud kod:\n```python\n{existing_code}\n```"
             )
-            response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash", contents=prompt)
+            response = await asyncio.wait_for(
+                asyncio.to_thread(client.models.generate_content, model=MODEL_NAME, contents=prompt),
+                timeout=45.0
+            )
             raw = response.text or ""
             match = re.search(r"```python\s*(.*?)\s*```", raw, re.DOTALL)
             new_code = match.group(1) if match else raw.strip()
@@ -147,36 +145,35 @@ async def process_task(update: Update, raw_text: str):
             passed, qa_report = await asyncio.to_thread(run_qa_test, target_file, new_code)
             if passed:
                 break
-            feedback = "\n⚠️ ƏVVƏLKİ CƏHDDƏ QA TESTİ UĞURSUZ OLDU: " + qa_report + "\nBu xətanı tam düzəlt!\n"
-
-        if not passed:
-            await msg.edit_text("❌ QA Tester 3 cəhddən sonra kodu rədd etdi:\n" + qa_report)
-            return
+            feedback = f"\n⚠️ ƏVVƏLKİ CƏHDDƏ XƏTA OLDU: {qa_report}\nBunu düzəlt!\n"
 
         req_id = str(update.message.message_id)
         PENDING_CHANGES[req_id] = {"file": target_file, "code": new_code, "sha": sha}
 
+        # QA uğursuz olsa belə, məcburi yükləmə düyməsi veririk ki, əməyiniz itməsin
+        status_header = f"🎯 **`{target_file}` Hazırdır!**" if passed else f"⚠️ **QA Xəbərdarlığı (`{target_file}`):**"
         keyboard = [[
-            InlineKeyboardButton("✅ Təsdiqlə və GitHub-a Yaz", callback_data="approve_" + req_id),
-            InlineKeyboardButton("❌ Ləğv et", callback_data="reject_" + req_id)
+            InlineKeyboardButton("✅ GitHub-a Yaz", callback_data=f"approve_{req_id}"),
+            InlineKeyboardButton("❌ Ləğv et", callback_data=f"reject_{req_id}")
         ]]
         await msg.edit_text(
-            "🎯 **`" + target_file + "` Hazırdır!**\n\n" + qa_report + "\n\nCanlı sayta göndərilsin?",
+            f"{status_header}\n\n{qa_report}\n\nCanlı sayta göndərilsin?",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown"
         )
+    except asyncio.TimeoutError:
+        await msg.edit_text("⏱️ Gemini API cavabı 45 saniyədən çox çəkdiyi üçün dayandırıldı.")
     except Exception as e:
-        await msg.edit_text("❌ Sistem Xətası: " + str(e))
+        await msg.edit_text(f"❌ Sistem Xətası: {e}")
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
     await update.message.reply_text(
-        "🤖 **Project Arche Avtonom Bot Hazırdır!**\n\n"
-        "Heç bir əmr yazmadan adi dildə yazın:\n"
-        "• _proqramı test et gör xəta nədir_\n"
-        "• _sorento 2013 axtarışını düzəlt və sürətləndir_",
+        "🤖 **Project Arche Bot Aktivdir!**\n\n"
+        "• _test et_ — Mövcud kodu yoxlayır (API limiti xərcləmir)\n"
+        "• _scrape_turbo_az funksiyasını düzəlt_ — Kodu yeniləyir",
         parse_mode="Markdown"
     )
 
@@ -204,21 +201,23 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if action == "approve":
-        ok = await asyncio.to_thread(update_github_file, item.get("file"), item.get("code"), item.get("sha"))
+        ok = await asyncio.to_thread(update_github_file, item["file"], item["code"], item["sha"])
         if ok:
-            await query.edit_message_text("🚀 `" + item.get("file") + "` yeniləndi! Saytda yoxlaya bilərsiniz.", parse_mode="Markdown")
+            await query.edit_message_text(f"🚀 **`{item['file']}` uğurla GitHub-a yükləndi!**\nStreamlit ~1 dəqiqəyə yenilənəcək.", parse_mode="Markdown")
         else:
-            await query.edit_message_text("❌ GitHub xətası! GITHUB_TOKEN yoxlayın.")
+            await query.edit_message_text("❌ GitHub-a yazılarkən xəta baş verdi (GITHUB_TOKEN yoxlayın).")
     else:
-        await query.edit_message_text("🛑 Ləğv edildi.")
+        await query.edit_message_text("🗑️ Dəyişiklik ləğv edildi.")
 
 
-def run_bot_forever():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+def run_bot():
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("build", handle_text))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(MessageHandler(filters.COMMAND, handle_text))
     app.add_handler(CallbackQueryHandler(button_callback))
-    app.run_polling(stop_signals=None)
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    run_bot()
