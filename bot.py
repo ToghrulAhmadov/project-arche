@@ -8,9 +8,9 @@ from google import genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, ContextTypes
 
-def github_api_url(path: str) -> str:
-    s = chr(47)
-    return "".join(["https:", s, s, "api.github.com", s, "repos", s, "ToghrulAhmadov", s, "project-arche", s, "contents", s, path])
+
+def get_secret(key: str, default: str = "") -> str:
+    return os.getenv(key) or st.secrets.get(key, default)
 
 
 TELEGRAM_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
@@ -21,12 +21,15 @@ GITHUB_TOKEN = get_secret("GITHUB_TOKEN")
 client = genai.Client(api_key=GEMINI_KEY)
 PENDING_CHANGES = {}
 
+
 def github_api_url(path: str) -> str:
     s = chr(47)
-    return f"https:{s}{s}://github.com{s}repos{s}ToghrulAhmadov{s}project-arche{s}contents{s}{path}"
+    return "".join(["https:", s, s, "://github.com", s, "repos", s, "ToghrulAhmadov", s, "project-arche", s, "contents", s, path])
+
 
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID == 0 or user_id == ADMIN_ID
+
 
 def get_github_file(path: str):
     url = github_api_url(path)
@@ -37,6 +40,7 @@ def get_github_file(path: str):
         content = base64.b64decode(data.get("content", "")).decode("utf-8")
         return content, data.get("sha")
     return "", None
+
 
 def update_github_file(path: str, new_code: str, sha: str = None):
     url = github_api_url(path)
@@ -50,10 +54,16 @@ def update_github_file(path: str, new_code: str, sha: str = None):
     r = requests.put(url, json=payload, headers=headers, timeout=15)
     return r.status_code in (200, 201)
 
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         return
-    await update.message.reply_text("🤖 **Project Arche Bot Hazırdır!**\nYazın: `/build app.py <tapşırıq>`", parse_mode="Markdown")
+    await update.message.reply_text(
+        "🤖 **Project Arche Bot Hazırdır!**\n\n"
+        "Yazın: `/build app.py <tapşırıq>`",
+        parse_mode="Markdown"
+    )
+
 
 async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
@@ -96,6 +106,7 @@ async def build_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await msg.edit_text(f"❌ Xəta: {e}")
 
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -116,6 +127,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("❌ GitHub xətası! GITHUB_TOKEN yoxlayın.")
     else:
         await query.edit_message_text("🛑 Ləğv edildi.")
+
 
 def run_bot_forever():
     loop = asyncio.new_event_loop()
